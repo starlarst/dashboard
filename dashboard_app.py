@@ -224,8 +224,28 @@ def _get_or_create_secret_key():
     env_secret = os.environ.get('FLASK_SECRET')
     if env_secret:
         return env_secret
-    log.warning("[secret_key] FLASK_SECRET is not set. A key file on a host with an ephemeral disk "
-                "(Render free tier) is regenerated on every deploy and logs everyone out — set FLASK_SECRET.")
+    # Persist in the database (Neon) so sessions survive restarts/deploys on ephemeral-disk hosts.
+    try:
+        conn = _db()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.commit()
+            row = conn.execute("SELECT value FROM app_secrets WHERE name = ?", ('session_key',)).fetchone()
+            if row and row[0]:
+                return row[0]
+            candidate = secrets.token_hex(32)
+            conn.execute("INSERT INTO app_secrets (name, value) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+                         ('session_key', candidate))
+            conn.commit()
+            row = conn.execute("SELECT value FROM app_secrets WHERE name = ?", ('session_key',)).fetchone()
+            if row and row[0]:
+                return row[0]
+        finally:
+            conn.close()
+    except Exception as e:
+        log.warning(f"[secret_key] database key storage failed: {e}")
+    log.warning("[secret_key] FLASK_SECRET is not set and the DB key is unavailable; falling back to a key file "
+                "that is regenerated on ephemeral disks (logs everyone out on deploy) — set FLASK_SECRET.")
     secret_file = os.path.join(DATA_DIR, '.flask_secret_key')
     try:
         if os.path.exists(secret_file):
