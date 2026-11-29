@@ -36,7 +36,7 @@ KEEP_LOUNGE = 1000
 SEND_INTERVAL = 1.0
 TYPING_TTL = 5.0               # seconds a "typing" signal stays alive
 REACTIONS = ('👍', '❤️', '😂', '😮', '😢', '🔥', '🎉', '⚔️')
-KEY_RE = re.compile(r'^(email|discord|google):[0-9]{1,30}$')   # Google ids are up to 21 digits
+KEY_RE = re.compile(r'^(discord|google|local):[0-9]{1,30}$')
 MAX_PINS = 25                  # pinned messages kept per channel
 
 # ── where data lives ───────────────────────────────────────────────────────
