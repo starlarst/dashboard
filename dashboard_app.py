@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone, UTC
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, RedirectResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -764,6 +764,13 @@ async def local_reset(request: Request):
     return {'ok': True, 'username': username, 'password': password, 'reset_code': reset}
 
 # ── Session routes ───────────────────────────────────────────────────────────
+_FAVICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0b1a1f"/>'
+                '<path d="M16 5l9 3v7c0 6-4 10-9 12-5-2-9-6-9-12V8z" fill="#22d3ee"/></svg>')
+
+@app.get('/favicon.ico', include_in_schema=False)
+def favicon():
+    return Response(_FAVICON_SVG, media_type='image/svg+xml', headers={'Cache-Control': 'public, max-age=86400'})
+
 @app.get('/api/me')
 def api_me(request: Request):
     user = request.session.get('user')
