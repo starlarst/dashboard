@@ -1,13 +1,10 @@
 const API_BASE = window.location.origin;
-
-// ── STATE ────────────────────────────────────────────────────────────
 let currentUser           = null;
 let isDashboardInitialized = false;
 let isShowingDashboard    = false;
 let notifications         = [];
 let cachedInventoryItems  = [];
 
-// ── SECURITY HELPERS ────────────────────────────────────────────────
 function escapeHTML(str) {
     if (str === null || str === undefined) return '';
     return String(str).replace(/[&<>"']/g, ch => ({
@@ -32,8 +29,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     checkAuth();
     setupSidebar();
-    setupDiscordButtons();
-    setupGoogleButton();
+    setupLocalAuth();
     setupNotifications();
     setupListItemModal();
     setupEditPlayerModal();
@@ -557,20 +553,99 @@ async function logout() {
 function switchTab() { /* no-op: single social login screen now */
 }
 
-function setupDiscordButtons() {
-    document.getElementById('discordLoginBtn')?.addEventListener('click', e => {
-        e.preventDefault();
-        showToast('Redirecting to Discord...');
-        setTimeout(() => { window.location.href = '/login/discord'; }, 500);
-    });
-}
+// ── Local accounts: username + generated password ──────────────────────────
+function setupLocalAuth() {
+    const $ = id => document.getElementById(id);
+    const forms = ['login-form', 'reset-form', 'creds-panel'];
+    let pending = null;                       // { username, password } held only until the player signs in
 
-function setupGoogleButton() {
-    document.getElementById('googleLoginBtn')?.addEventListener('click', e => {
-        e.preventDefault();
-        showToast('Redirecting to Google...');
-        setTimeout(() => { window.location.href = '/login/google'; }, 500);
+    function showPanel(id) {
+        forms.forEach(f => { $(f).hidden = f !== id; });
+        $('loginError').textContent = '';
+        $('resetError').textContent = '';
+    }
+
+    async function post(url, body) {
+        try {
+            const r = await fetch(url, {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+            });
+            const d = await r.json().catch(() => ({}));
+            return { ok: r.ok && d.ok !== false, status: r.status, data: d };
+        } catch (e) {
+            return { ok: false, status: 0, data: { error: 'Could not reach the server. Check your connection.' } };
+        }
+    }
+
+    function showCredentials(d) {
+        pending = { username: d.username, password: d.password };
+        $('credUser').textContent = d.username;
+        $('credPass').textContent = d.password;
+        $('credReset').textContent = d.reset_code;
+        $('credSaved').checked = false;
+        $('credContinue').disabled = true;
+        showPanel('creds-panel');
+    }
+
+    function clearCredentials() {
+        pending = null;
+        ['credUser', 'credPass', 'credReset'].forEach(id => { $(id).textContent = ''; });
+    }
+
+    $('createBtn').addEventListener('click', async () => {
+        $('createBtn').disabled = true;
+        const r = await post('/api/local/register', {});
+        $('createBtn').disabled = false;
+        if (r.ok) showCredentials(r.data);
+        else $('loginError').textContent = r.data.error || 'Could not create the account.';
     });
+
+    $('login-form').addEventListener('submit', async e => {
+        e.preventDefault();
+        $('loginBtn').disabled = true;
+        const r = await post('/api/local/login', {
+            username: $('loginUser').value.trim(), password: $('loginPass').value,
+        });
+        $('loginBtn').disabled = false;
+        if (r.ok) { $('loginPass').value = ''; window.location.reload(); return; }
+        $('loginError').textContent = r.data.error || 'Could not sign in.';
+    });
+
+    $('forgotBtn').addEventListener('click', () => { showPanel('reset-form'); $('resetUser').value = $('loginUser').value.trim(); });
+    $('resetBack').addEventListener('click', () => showPanel('login-form'));
+
+    $('reset-form').addEventListener('submit', async e => {
+        e.preventDefault();
+        $('resetBtn').disabled = true;
+        const r = await post('/api/local/reset', {
+            username: $('resetUser').value.trim(), reset_code: $('resetCode').value,
+        });
+        $('resetBtn').disabled = false;
+        $('resetCode').value = '';
+        if (r.ok) showCredentials(r.data);
+        else $('resetError').textContent = r.data.error || 'Could not reset the password.';
+    });
+
+    $('credSaved').addEventListener('change', () => { $('credContinue').disabled = !$('credSaved').checked; });
+
+    $('credContinue').addEventListener('click', async () => {
+        if (!pending) return;
+        $('credContinue').disabled = true;
+        const r = await post('/api/local/login', pending);
+        if (r.ok) { clearCredentials(); window.location.reload(); return; }
+        $('credContinue').disabled = false;
+        clearCredentials();
+        showPanel('login-form');
+        $('loginError').textContent = r.data.error || 'Sign-in failed. Use your new details to sign in.';
+    });
+
+    document.querySelectorAll('.auth-copy').forEach(btn => btn.addEventListener('click', async () => {
+        const text = $(btn.dataset.copy).textContent;
+        try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; }
+        catch (e) { btn.textContent = 'Select & copy'; }
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+    }));
 }
 
 // ════════════════════════════════════════════════════════════════════
