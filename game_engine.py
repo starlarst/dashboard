@@ -1353,7 +1353,7 @@ def register_game_routes(app, db_factory):
             q = next((q for q in GUILD_QUESTS if q[0] == body.get('id')), None)
             if not q:
                 return _err('Unknown mission.')
-            qid, name, _d, need_rank, counter = q[0], q[1], q[2], q[3], q[4]
+            qid, name, need_rank, counter = q[0], q[1], q[3], q[4]
             if qid in st['quests_done']:
                 return _err('You already completed that mission.')
             if qid in st['quests_active']:
