@@ -2265,6 +2265,8 @@ def register_community_routes(app, db_factory):
         if last is not None and now - last < 0.5:
             return _err('Searching too fast.', 429)
         _last_gif_search[ident['key']] = now
+        if len(_last_gif_search) > 5000:
+            _last_gif_search.clear()
         q = CTRL_RE.sub('', q or '').strip().lower()[:50]
         cache_key = (sticker, q)
         hit = _gif_cache.get(cache_key)
