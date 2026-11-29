@@ -304,12 +304,16 @@ def _strict_rate_limit(ip, max_calls=3, window=60, scope='default'):
     now = time.time()
     key = f'strict:{scope}:{ip}'
     hits = [t for t in _rate_limits.get(key, []) if now - t < window]
-    _rate_limits[key] = hits
     if len(hits) >= max_calls:
+        _rate_limits[key] = hits
         if len(hits) >= max_calls * 3:
             _ban_ip(ip, f"rate abuse on sensitive endpoint ({len(hits)} hits)")
         return True
-    _rate_limits[key].append(now)
+    hits.append(now)
+    _rate_limits[key] = hits
+    if len(_rate_limits) > 5000:   # drop expired buckets so the dict cannot grow without bound
+        for k in [k for k, v in _rate_limits.items() if not v or now - v[-1] > 3600]:
+            _rate_limits.pop(k, None)
     return False
 
 def _json(content: dict, status_code: int = 200):
