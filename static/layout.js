@@ -163,6 +163,8 @@
     fetch('/api/me', { credentials: 'same-origin' })
         .then(r => r.json())
         .then(data => {
+            if (data && data.logged_in === false) return;   // logged out: skip user + game-state calls (avoids a 401)
+            loadGameLevel();
             const u = data.user || data;
             if (!u) return;
             const name = u.nickname || u.username;
@@ -183,15 +185,17 @@
         .catch(() => {});
 
     // The game engine is the source of truth for the level shown in the sidebar.
-    fetch('/api/game/state', { credentials: 'same-origin' })
-        .then(r => r.json())
-        .then(d => {
-            const rEl = document.getElementById('sidebar-userrole');
-            if (d && d.ok && rEl) {
-                rEl.textContent = `Level ${d.state.level}` + (d.state.adv_rank ? ` · Rank ${d.state.adv_rank}` : '');
-            }
-        })
-        .catch(() => {});
+    function loadGameLevel() {
+        fetch('/api/game/state', { credentials: 'same-origin' })
+            .then(r => r.json())
+            .then(d => {
+                const rEl = document.getElementById('sidebar-userrole');
+                if (d && d.ok && rEl) {
+                    rEl.textContent = `Level ${d.state.level}` + (d.state.adv_rank ? ` · Rank ${d.state.adv_rank}` : '');
+                }
+            })
+            .catch(() => {});
+    }
 
     window.RealmNav = {
         open:   () => setOpen(true),
