@@ -1,5 +1,7 @@
 import os
+import re
 import sys
+import hashlib
 import json
 import hmac
 import time
@@ -10,10 +12,8 @@ import threading
 from contextlib import asynccontextmanager
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone, UTC
-from urllib.parse import urlencode
 
 import uvicorn
-import requests as http_requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, PlainTextResponse
@@ -39,26 +39,9 @@ def _require_env(name):
         raise ValueError(f"{name} not found in .env file!")
     return val.strip()
 
-DISCORD_CLIENT_ID = _require_env('DISCORD_CLIENT_ID')
-DISCORD_CLIENT_SECRET = _require_env('DISCORD_CLIENT_SECRET')
-DISCORD_REDIRECT_URI = _require_env('DISCORD_REDIRECT_URI')
-DISCORD_API = 'https://discord.com/api'
-
-GOOGLE_CLIENT_ID = os.getenv(
-    'GOOGLE_CLIENT_ID',
-    '1039889826782-sbk3rm2io1a6r3eiu6oh1cgs7chrlkac.apps.googleusercontent.com').strip()
-GOOGLE_CLIENT_SECRET = _require_env('GOOGLE_CLIENT_SECRET')
-# Must be the Google handler (/callback/google), NOT /callback (that's Discord's), and must match
-# the "Authorized redirect URIs" entry in the Google Cloud console exactly.
-GOOGLE_REDIRECT_URI = os.getenv('GOOGLE_REDIRECT_URI', 'https://rpghost.qzz.io/callback/google').strip()
-
-GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
-GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
-GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v3/userinfo'
-
-ADMIN_EMAIL = os.getenv('ADMIN_EMAIL')
-if not ADMIN_EMAIL:
-    log.warning("[Admin] ADMIN_EMAIL not set — no account will have admin access.")
+ADMIN_USERNAME = (os.getenv('ADMIN_USERNAME') or '').strip()
+if not ADMIN_USERNAME:
+    log.warning("[Admin] ADMIN_USERNAME not set — no account will have admin access.")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = BASE_DIR
@@ -119,6 +102,11 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'active', end_time TIMESTAMP NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
             "ALTER TABLE auctions ADD COLUMN IF NOT EXISTS rarity TEXT NOT NULL DEFAULT 'common'",
+            """CREATE TABLE IF NOT EXISTS local_accounts (
+                username TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL, reset_hash TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                password_changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
             """CREATE TABLE IF NOT EXISTS guild_members (
                 account_key TEXT NOT NULL, guild_name TEXT NOT NULL,
                 joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (account_key))""",
@@ -326,23 +314,17 @@ async def _get_json(request: Request) -> dict:
     except Exception:
         return {}
 
-def _is_admin_email(email: str) -> bool:
-    if not ADMIN_EMAIL or not email:
-        return False
-    return email.strip().lower() == ADMIN_EMAIL.strip().lower()
-
-def _compute_admin(email: str, email_verified: bool) -> bool:
-    """Admin = the provider says this email is verified AND it equals ADMIN_EMAIL.
-    Without the verified check, anyone could put your admin address on a Discord account and get in."""
-    return bool(email_verified) and _is_admin_email(email)
+def _compute_admin(login_name) -> bool:
+    """Admin = this account's login name equals ADMIN_USERNAME (set in the environment)."""
+    return bool(ADMIN_USERNAME) and bool(login_name) and login_name == ADMIN_USERNAME
 
 def _session_is_admin(user) -> bool:
-    return bool(user) and _compute_admin(user.get('email', ''), user.get('email_verified', False))
+    return bool(user) and user.get('auth_type') == 'local' and _compute_admin(user.get('login_name'))
 
 def _split_account(raw):
     if ':' in raw:
         t, u = raw.split(':', 1)
-        return (t if t in ('discord', 'google') else 'discord'), u
+        return (t if t in ('discord', 'google', 'local') else 'discord'), u
     return 'discord', raw
 
 def _may_access_account(user, user_id: str) -> bool:
@@ -575,14 +557,49 @@ async def ddos_guard(request: Request, call_next):
 
     return _add_security_headers(response, req_id=getattr(request.state, 'req_id', None))
 
-# ── Sign-in bookkeeping shared by both providers ─────────────────────────────
-def _finish_login(request, *, uid, username, email, email_verified, avatar, auth_type, ip):
+# ── Local accounts: server-generated username, password and reset code ──────
+# Shown to the player exactly once. Only scrypt hashes are stored, so nobody (including staff)
+# can read a password back. Losing the password AND the reset code means losing the account.
+_USER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+_PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
+_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+def _random_text(alphabet, n):
+    return ''.join(secrets.choice(alphabet) for _ in range(n))
+
+def _gen_password():
+    return _random_text(_PW_ALPHABET, 16)
+
+def _gen_reset_code():
+    return '-'.join(_random_text(_CODE_ALPHABET, 4) for _ in range(4))
+
+def _norm_code(raw):
+    """Reset codes are compared without dashes, spaces or case."""
+    return re.sub(r'[^A-Z0-9]', '', str(raw or '').upper())[:32]
+
+def _hash_secret(secret: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(secret.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+def _verify_secret(secret: str, stored: str) -> bool:
+    try:
+        _, salt_hex, dk_hex = stored.split('$')
+        dk = hashlib.scrypt(secret.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(dk, bytes.fromhex(dk_hex))
+    except Exception:
+        return False
+
+_DUMMY_HASH = _hash_secret('not-a-real-password')   # checked on unknown usernames so timing doesn't reveal them
+
+def _finish_login(request, *, uid, username, login_name, avatar, auth_type, ip):
     game_data = get_stats(auth_type, uid)
     request.session['user'] = {
         'discord_id': str(uid),        # legacy key name — holds the account id regardless of provider
         'username': username,
-        'email': email,
-        'email_verified': bool(email_verified),
+        'login_name': login_name,      # stable login name; the display name can change, this cannot
+        'email': '',
+        'email_verified': False,
         'avatar': avatar,
         'level': game_data.get('level', 1),
         'gold': game_data.get('gold', 0),
@@ -594,11 +611,11 @@ def _finish_login(request, *, uid, username, email, email_verified, avatar, auth
         'login_at': datetime.now(UTC).isoformat(),
         'ip': ip,
         'auth_type': auth_type,
-        'is_admin': _compute_admin(email, email_verified),
+        'is_admin': _compute_admin(login_name),
     }
     save_stats(auth_type, str(uid), {'name': username, 'avatar': avatar})
 
-    sid = str(uid) if auth_type == 'discord' else f'{auth_type}:{uid}'
+    sid = f'{auth_type}:{uid}'
     _session_log.setdefault(sid, []).append({
         'ip': ip,
         'ua': request.headers.get('user-agent', '')[:120],
@@ -620,156 +637,111 @@ def _finish_login(request, *, uid, username, email, email_verified, avatar, auth
     except Exception as e:
         log.warning(f"[login] account_links update failed: {e}")
 
-    # activity_log uses the plain account id everywhere (profile + community read it that way)
     _log_activity(uid, "login", f"from {ip}")
-    log.info(f"[OAuth/{auth_type}] Logged in: {username} (ID: {uid})")
+    log.info(f"[login] {login_name} signed in (account {uid})")
 
-# ── Discord OAuth ────────────────────────────────────────────────────────────
-@app.get('/login/discord')
-async def discord_login(request: Request):
-    state = secrets.token_urlsafe(32)
-    request.session['oauth_state'] = state
-    params = {
-        'client_id': DISCORD_CLIENT_ID,
-        'redirect_uri': DISCORD_REDIRECT_URI,
-        'response_type': 'code',
-        'scope': 'identify email',
-        'state': state,
-    }
-    return RedirectResponse(f"{DISCORD_API}/oauth2/authorize?{urlencode(params)}")
+def _local_register_work():
+    conn = _db()
+    try:
+        for _ in range(20):
+            username = 'Adventurer-' + _random_text(_USER_ALPHABET, 6)
+            if conn.execute("SELECT 1 FROM local_accounts WHERE username = ?", (username,)).fetchone():
+                continue
+            uid = str(secrets.randbelow(9 * 10**14) + 10**14)        # 15 digits: fits BIGINT, like Discord ids
+            password, reset = _gen_password(), _gen_reset_code()
+            conn.execute(
+                "INSERT INTO local_accounts (username, uid, password_hash, reset_hash) VALUES (?, ?, ?, ?)",
+                (username, uid, _hash_secret(password), _hash_secret(_norm_code(reset))))
+            conn.commit()
+            return username, password, reset
+        return None
+    finally:
+        conn.close()
 
-@app.get('/callback')
-def discord_callback(request: Request):      # plain def: blocking HTTP + DB run in FastAPI's threadpool
+@app.post('/api/local/register')
+async def local_register(request: Request):
     ip = _get_real_ip(request)
-    code = request.query_params.get('code')
-    error = request.query_params.get('error')
-    state = request.query_params.get('state', '')
+    if _strict_rate_limit(ip, max_calls=5, window=3600, scope='register'):
+        return _json({'ok': False, 'error': 'Too many new adventurers from this network. Try again later.'}, 429)
+    try:
+        made = await run_in_threadpool(_local_register_work)
+    except Exception as e:
+        log.error(f"[register] failed: {e}")
+        return _json({'ok': False, 'error': 'Could not create the account. Please try again.'}, 500)
+    if not made:
+        return _json({'ok': False, 'error': 'Could not create the account. Please try again.'}, 500)
+    username, password, reset = made
+    # Nothing is logged in yet: the player must confirm they saved these, then signs in.
+    return {'ok': True, 'username': username, 'password': password, 'reset_code': reset}
 
-    expected_state = request.session.pop('oauth_state', None)
-    if not expected_state or not hmac.compare_digest(state, expected_state):
-        log.warning(f"[OAuth] state mismatch/missing from {ip} — possible CSRF, rejecting callback")
-        return RedirectResponse('/?auth=failed')
-
-    if error or not code:
-        log.warning(f"[OAuth] callback error param={error} code_present={bool(code)}")
-        return RedirectResponse('/?auth=failed')
-
-    token_res = http_requests.post(
-        f'{DISCORD_API}/oauth2/token',
-        data={
-            'client_id': DISCORD_CLIENT_ID,
-            'client_secret': DISCORD_CLIENT_SECRET,
-            'grant_type': 'authorization_code',
-            'code': code,
-            'redirect_uri': DISCORD_REDIRECT_URI,
-        },
-        headers={'Content-Type': 'application/x-www-form-urlencoded'},
-        timeout=HTTP_TIMEOUT,
-    )
-    if token_res.status_code != 200:
-        log.warning(f'[OAuth] Token exchange failed ({token_res.status_code}): {token_res.text}')
-        return RedirectResponse('/?auth=failed')
-
-    access_token = token_res.json().get('access_token')
-    user_res = http_requests.get(
-        f'{DISCORD_API}/users/@me',
-        headers={'Authorization': f'Bearer {access_token}'},
-        timeout=HTTP_TIMEOUT,
-    )
-    if user_res.status_code != 200:
-        log.warning(f'[OAuth] /users/@me failed ({user_res.status_code}): {user_res.text}')
-        return RedirectResponse('/?auth=failed')
-
-    discord_user = user_res.json()
-    user_id = int(discord_user['id'])
-    avatar_hash = discord_user.get('avatar')
-    avatar_url = (
-        f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.png"
-        if avatar_hash
-        else f"https://cdn.discordapp.com/embed/avatars/{user_id % 5}.png"
-    )
-    _finish_login(
-        request, uid=user_id,
-        username=discord_user.get('global_name') or discord_user.get('username', 'Player'),
-        email=discord_user.get('email') or '',
-        email_verified=discord_user.get('verified', False),
-        avatar=avatar_url, auth_type='discord', ip=ip,
-    )
-    return RedirectResponse('/?auth=success')
-
-# ── Google OAuth ─────────────────────────────────────────────────────────────
-@app.get('/login/google')
-async def google_login(request: Request):
-    state = secrets.token_urlsafe(32)
-    request.session['oauth_state'] = state
-    params = {
-        'client_id': GOOGLE_CLIENT_ID,
-        'redirect_uri': GOOGLE_REDIRECT_URI,
-        'response_type': 'code',
-        'scope': 'openid email profile',
-        'state': state,
-        'access_type': 'online',
-        'prompt': 'select_account',
-    }
-    return RedirectResponse(f"{GOOGLE_AUTH_URL}?{urlencode(params)}")
-
-@app.get('/callback/google')
-def google_callback(request: Request):
+@app.post('/api/local/login')
+async def local_login(request: Request):
     ip = _get_real_ip(request)
-    code = request.query_params.get('code')
-    error = request.query_params.get('error')
-    state = request.query_params.get('state', '')
+    if _strict_rate_limit(ip, max_calls=10, window=300, scope='login'):
+        return _json({'ok': False, 'error': 'Too many attempts. Wait a few minutes and try again.'}, 429)
+    body = await _get_json(request)
+    username = str(body.get('username') or '').strip()[:60]
+    password = str(body.get('password') or '')[:200]
 
-    expected_state = request.session.pop('oauth_state', None)
-    if not expected_state or not hmac.compare_digest(state, expected_state):
-        log.warning(f"[OAuth/Google] state mismatch/missing from {ip} — possible CSRF, rejecting callback")
-        return RedirectResponse('/?auth=failed')
+    def work():
+        conn = _db()
+        try:
+            row = conn.execute("SELECT username, uid, password_hash FROM local_accounts WHERE username = ?",
+                               (username,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            _verify_secret(password, _DUMMY_HASH)
+            return None
+        return row if _verify_secret(password, row['password_hash']) else None
 
-    if error or not code:
-        log.warning(f"[OAuth/Google] callback error param={error} code_present={bool(code)}")
-        return RedirectResponse('/?auth=failed')
+    row = await run_in_threadpool(work)
+    if not row:
+        return _json({'ok': False, 'error': 'Wrong adventurer name or password.'}, 401)
+    await run_in_threadpool(_finish_login, request, uid=row['uid'], username=row['username'],
+                            login_name=row['username'], avatar=None, auth_type='local', ip=ip)
+    return {'ok': True}
 
-    token_res = http_requests.post(
-        GOOGLE_TOKEN_URL,
-        data={
-            'client_id': GOOGLE_CLIENT_ID,
-            'client_secret': GOOGLE_CLIENT_SECRET,
-            'grant_type': 'authorization_code',
-            'code': code,
-            'redirect_uri': GOOGLE_REDIRECT_URI,
-        },
-        headers={'Content-Type': 'application/x-www-form-urlencoded'},
-        timeout=HTTP_TIMEOUT,
-    )
-    if token_res.status_code != 200:
-        log.warning(f'[OAuth/Google] Token exchange failed ({token_res.status_code}): {token_res.text}')
-        return RedirectResponse('/?auth=failed')
+def _local_reset_work(username, code):
+    conn = _db()
+    try:
+        row = conn.execute("SELECT username, reset_hash FROM local_accounts WHERE username = ?",
+                           (username,)).fetchone()
+        if not row:
+            _verify_secret(code, _DUMMY_HASH)
+            return None
+        if not _verify_secret(code, row['reset_hash']):
+            return None
+        # Using a reset code replaces the password AND the code: each one works exactly once.
+        new_password, new_reset = _gen_password(), _gen_reset_code()
+        conn.execute(
+            "UPDATE local_accounts SET password_hash = ?, reset_hash = ?, password_changed_at = CURRENT_TIMESTAMP "
+            "WHERE username = ?",
+            (_hash_secret(new_password), _hash_secret(_norm_code(new_reset)), username))
+        conn.commit()
+        return username, new_password, new_reset
+    finally:
+        conn.close()
 
-    access_token = token_res.json().get('access_token')
-    user_res = http_requests.get(
-        GOOGLE_USERINFO_URL,
-        headers={'Authorization': f'Bearer {access_token}'},
-        timeout=HTTP_TIMEOUT,
-    )
-    if user_res.status_code != 200:
-        log.warning(f'[OAuth/Google] userinfo failed ({user_res.status_code}): {user_res.text}')
-        return RedirectResponse('/?auth=failed')
-
-    google_user = user_res.json()
-    user_id = google_user.get('sub')
-    if not user_id:
-        log.warning('[OAuth/Google] userinfo response missing sub (unique id)')
-        return RedirectResponse('/?auth=failed')
-
-    email = google_user.get('email', '')
-    name = google_user.get('name') or (email.split('@')[0] if email else 'Player')
-    avatar_url = google_user.get('picture') or f"https://ui-avatars.com/api/?name={name}&background=4285F4&color=fff&size=64"
-    _finish_login(
-        request, uid=user_id, username=name, email=email,
-        email_verified=google_user.get('email_verified', False),
-        avatar=avatar_url, auth_type='google', ip=ip,
-    )
-    return RedirectResponse('/?auth=success')
+@app.post('/api/local/reset')
+async def local_reset(request: Request):
+    ip = _get_real_ip(request)
+    if _strict_rate_limit(ip, max_calls=5, window=900, scope='reset'):
+        return _json({'ok': False, 'error': 'Too many attempts. Wait a few minutes and try again.'}, 429)
+    body = await _get_json(request)
+    username = str(body.get('username') or '').strip()[:60]
+    code = _norm_code(body.get('reset_code'))
+    if not username or not code:
+        return _json({'ok': False, 'error': 'Enter your adventurer name and reset code.'}, 400)
+    try:
+        made = await run_in_threadpool(_local_reset_work, username, code)
+    except Exception as e:
+        log.error(f"[reset] failed: {e}")
+        return _json({'ok': False, 'error': 'Could not reset the password. Please try again.'}, 500)
+    if not made:
+        return _json({'ok': False, 'error': 'That adventurer name or reset code is not correct.'}, 401)
+    username, password, reset = made
+    return {'ok': True, 'username': username, 'password': password, 'reset_code': reset}
 
 # ── Session routes ───────────────────────────────────────────────────────────
 @app.get('/api/me')
@@ -778,7 +750,7 @@ def api_me(request: Request):
     if not user:
         return {'logged_in': False}
 
-    # Re-check admin status against the current ADMIN_EMAIL each time, in case it changed since login.
+    # Re-check admin status against the current ADMIN_USERNAME each time, in case it changed since login.
     is_admin = _session_is_admin(user)
     if is_admin != user.get('is_admin', False):
         session_user = dict(request.session['user'])
@@ -908,7 +880,7 @@ def api_admin_users(request: Request):
                 'nickname': d.get('name') or uid,
                 'avatar': d.get('avatar') or 'https://api.dicebear.com/7.x/avataaars/svg?seed=default',
                 'email': '—',  # email isn't persisted outside the session
-                'is_admin': False,  # computed live on login from ADMIN_EMAIL; not stored per-account
+                'is_admin': False,  # computed live on login from ADMIN_USERNAME; not stored per-account
                 'created_at': links.get(uid) or r['last_updated'],
                 'last_login': links.get(uid) or 'Never',
                 'is_online': sid in _session_log and bool(_session_log.get(sid)),
@@ -921,7 +893,7 @@ def api_admin_users(request: Request):
             'stats': {
                 'total': len(user_list),
                 'online': sum(1 for u in user_list if u.get('is_online')),
-                'admins': 1 if ADMIN_EMAIL else 0,
+                'admins': 1 if ADMIN_USERNAME else 0,
             }
         }
     except Exception as e:
@@ -938,8 +910,8 @@ def api_admin_toggle_admin(user_id: str, request: Request):
         return denied
     return _json({
         'ok': False,
-        'error': 'Admin status is set by the ADMIN_EMAIL environment variable, '
-                 'not per-account — update ADMIN_EMAIL to change who has admin access.'
+        'error': 'Admin status is set by the ADMIN_USERNAME environment variable, '
+                 'not per-account — update ADMIN_USERNAME to change who has admin access.'
     }, 400)
 
 @app.delete('/api/admin/users/{user_id}')
@@ -1489,6 +1461,7 @@ async def api_auction_create(request: Request):
         return _json({'ok': False, 'error': 'Not logged in'}, 401)
     if _strict_rate_limit(_get_real_ip(request), max_calls=10, window=60, scope='auction_create'):
         return _json({'ok': False, 'error': 'Too many listings. Slow down.'}, 429)
+    # Auctions credit gold and items by bare Discord id, so only Discord accounts may trade for now.
     if (user.get('auth_type') or 'discord') != 'discord':
         return _json({'ok': False, 'error': 'Auctions are only available for Discord accounts right now.'}, 403)
 
