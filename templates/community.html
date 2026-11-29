@@ -78,6 +78,7 @@
         .cm-msg-body img.sticker { max-width: 150px; max-height: 150px; background: transparent; }
         .cm-msg-body img.cm-media, .cm-msg-body video.cm-media { display: block; max-width: min(420px, 100%); max-height: 320px; border-radius: 10px; margin-top: 4px; background: var(--dash-glass); }
         .cm-msg-body img.cm-media { cursor: zoom-in; }
+        .cm-media-fail { display: inline-block; margin-top: 4px; padding: 6px 10px; border-radius: 8px; font-size: .8rem; color: var(--dash-text-dim); background: var(--dash-glass); }
         .cm-newpill { position: absolute; left: 50%; transform: translateX(-50%); bottom: 96px; display: none; font: inherit; font-size: .8rem; font-weight: 600; cursor: pointer; padding: 7px 14px; border-radius: 99px; border: 0; background: var(--dash-teal); color: #04161a; box-shadow: 0 6px 20px rgba(0,0,0,.4); }
         .cm-newpill.show { display: block; }
         .cm-notice { margin: 0 16px 8px; padding: 8px 12px; border-radius: 10px; font-size: .8rem; background: var(--dash-glass); color: var(--dash-text-dim); display: none; }
@@ -481,7 +482,11 @@
         });
 
         // ── members list ──────────────────────────────────
+        let listSig = '';
         function renderList() {
+            const sig = JSON.stringify([channel, query, members.map(m => [m.key, m.name, m.status, m.status_text, m.unread, m.blocked, m.avatar])]);
+            if (sig === listSig && $('list').childElementCount) return;   // nothing changed: keep focus and scroll
+            listSig = sig;
             const groups = {};
             members.forEach(m => (groups[m.status] = groups[m.status] || []).push(m));
             const row = m => `<div class="cm-rowwrap">
@@ -873,6 +878,24 @@
         function toBottom() { const el = $('msgs'); el.scrollTop = el.scrollHeight; $('newPill').classList.remove('show'); }
         function videoPlaying() { return Array.from($('msgs').querySelectorAll('video')).some(v => !v.paused && !v.ended); }
 
+        // Each message's DOM node is cached with its HTML. A repaint reuses the node unless its HTML changed,
+        // so photos and GIFs that already loaded stay on screen instead of blanking and reloading.
+        const nodeCache = new Map();
+        let channelLoaded = false;
+        function nodeFor(key, html, used) {
+            used.add(key);
+            const hit = nodeCache.get(key);
+            if (hit && hit.html === html) return hit.node;
+            const t = document.createElement('template');
+            t.innerHTML = html.trim();
+            const node = t.content.firstElementChild;
+            nodeCache.set(key, { html, node });
+            return node;
+        }
+        function pruneNodeCache(used) {
+            for (const k of Array.from(nodeCache.keys())) if (!used.has(k)) nodeCache.delete(k);
+        }
+
         // replace: full reset/scroll to bottom. quiet: never show the "New messages" pill.
         // force: repaint even while a message is being edited.
         function paint(replace, quiet, force) {
@@ -882,14 +905,22 @@
             deferredPaint = false;
             const el = $('msgs');
             const stick = replace || nearBottom();
+            const used = new Set(), nodes = [];
+            const add = (key, html) => nodes.push(nodeFor(key, html, used));
             if (!rendered.length) {
-                el.innerHTML = `<div class="cm-empty">${channel === 'lounge' ? 'The Lounge is quiet. Be the first to say something.' : 'No messages yet. Say hello.'}</div>`;
+                const txt = !channelLoaded ? 'Loading messages…'
+                    : channel === 'lounge' ? 'The Lounge is quiet. Be the first to say something.' : 'No messages yet. Say hello.';
+                add('empty', `<div class="cm-empty">${esc(txt)}</div>`);
             } else {
                 const dividerAt = lastReadId > 0 ? rendered.findIndex(m => m.id > lastReadId && !m.mine) : -1;
-                el.innerHTML = (hasMore ? '<button type="button" class="cm-minibtn cm-older" data-act="older">Load older messages</button>' : '')
-                    + rendered.map((m, i) => (i === dividerAt ? '<div class="cm-divider" role="separator"><span>New messages</span></div>' : '')
-                        + msgHtml(m, rendered[i - 1], i === dividerAt)).join('');
+                if (hasMore) add('older', '<button type="button" class="cm-minibtn cm-older" data-act="older">Load older messages</button>');
+                rendered.forEach((m, i) => {
+                    if (i === dividerAt) add('divider', '<div class="cm-divider" role="separator"><span>New messages</span></div>');
+                    add('m' + m.id, msgHtml(m, rendered[i - 1], i === dividerAt));
+                });
             }
+            pruneNodeCache(used);
+            el.replaceChildren(...nodes);
             if (stick) toBottom(); else if (!quiet) $('newPill').classList.add('show');
             if (editingId !== null && force) {
                 const t = $('editBox');
@@ -897,6 +928,22 @@
             }
         }
         $('newPill').addEventListener('click', toBottom);
+
+        // Media that fails to load: retry once, then show a note instead of a blank box.
+        $('msgs').addEventListener('error', e => {
+            const im = e.target;
+            if (!(im instanceof HTMLImageElement) && !(im instanceof HTMLVideoElement)) return;
+            if (!im.closest('.cm-msg-body')) return;
+            if (!im.dataset.retried) {
+                im.dataset.retried = '1';
+                setTimeout(() => { if (im.isConnected) im.src = im.src; }, 1500);
+                return;
+            }
+            const note = document.createElement('span');
+            note.className = 'cm-media-fail';
+            note.textContent = im instanceof HTMLVideoElement ? 'Video could not load' : 'Image could not load';
+            im.replaceWith(note);
+        }, true);
         ['pause', 'ended'].forEach(ev => $('msgs').addEventListener(ev, () => { if (deferredPaint) paint(false, true); }, true));
 
         // ── message actions (one delegated listener) ──────
@@ -1003,6 +1050,7 @@
 
         async function openChannel(ch) {
             channel = ch; lastId = 0; lastReadId = 0; rendered = []; otherInfo = null; hasMore = false; otherSig = '';
+            channelLoaded = false; nodeCache.clear();
             replyTo = null; editingId = null; editDraft = ''; pickerFor = null;
             clearUpload();
             renderReply(); renderTyping([]);
@@ -1014,11 +1062,13 @@
         }
 
         async function pollMessages(initial) {
-            if (busyMsgs) return;
-            busyMsgs = true;
+            // Background polls skip while one is running. An initial load (opening a conversation) always runs,
+            // otherwise it would be dropped and the old messages would later be mistaken for new ones.
+            if (!initial && busyMsgs) return;
+            if (!initial) busyMsgs = true;
             const ch = channel;
             const r = await api('GET', `messages?channel=${encodeURIComponent(ch)}&after=${initial ? 0 : lastId}`);
-            busyMsgs = false;
+            if (!initial) busyMsgs = false;
             if (ch !== channel) return;                       // user switched conversations meanwhile
             if (!r.ok) {
                 if (initial) { rendered = []; $('msgs').innerHTML = `<div class="cm-empty">${esc(r.data.error || 'Could not load messages.')}</div>`; if (r.status === 404) setTimeout(() => openChannel('lounge'), 1200); }
@@ -1034,7 +1084,7 @@
             }
             let changed = initial, gotNew = false;
             if (initial) {
-                rendered = r.data.messages; hasMore = !!r.data.has_more;
+                rendered = r.data.messages; hasMore = !!r.data.has_more; channelLoaded = true;
                 if (typeof r.data.last_read_id === 'number') lastReadId = r.data.last_read_id;
             } else if (r.data.messages.length) {
                 const fresh = r.data.messages.filter(m => !rendered.some(x => x.id === m.id));
@@ -1522,7 +1572,7 @@
             });
         }
 
-        // ── photo lightbox ────────────────────────────────
+       
         function openLightbox(src) {
             const prev = document.activeElement;
             const d = document.createElement('div');
@@ -1552,8 +1602,6 @@
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) { api('POST', 'heartbeat', { active: true }); pollMessages(false); loadMembers(); }
         });
-
-        // ── boot ──────────────────────────────────────────
         (async function init() {
             const r = await api('GET', 'me');
             if (!r.ok) { $('msgs').innerHTML = `<div class="cm-empty">${esc(r.data.error || 'Could not load the Community. Try again later.')}</div>`; return; }
