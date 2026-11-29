@@ -171,7 +171,7 @@ body {
     box-shadow: 0 0 20px rgba(45,217,232, 0.05);
 }
 
-.auth-form { display: none; animation: fadeSlide 0.4s var(--ease-snap); }
+.auth-form { display: block; animation: fadeSlide 0.4s var(--ease-snap); }
 .auth-form.active { display: block; }
 
 .input-group { position: relative; margin-bottom: 1.2rem; }
