@@ -45,13 +45,27 @@
 
     const slot = document.getElementById('layout-slot');
     if (!slot) return;
+
+    // Accessibility: a skip link and a focusable main landmark on every page (some templates omit the id).
+    document.addEventListener('DOMContentLoaded', () => {
+        const main = document.querySelector('main');
+        if (!main) return;
+        if (!main.id) main.id = 'main-content';
+        main.setAttribute('tabindex', '-1');
+        if (document.querySelector('.skip-link')) return;
+        const skip = document.createElement('a');
+        skip.className = 'skip-link';
+        skip.href = '#' + main.id;
+        skip.textContent = 'Skip to main content';
+        document.body.prepend(skip);
+    });
     const currentPage = document.body.dataset.page || '';
     const onDashboard = currentPage === 'overview';
 
     const navItem = item => {
         const href = (onDashboard && DASHBOARD_TABS.has(item.key)) ? '#' : item.href;
         return `
-        <li><a href="${href}" data-page="${item.key}"${item.key === currentPage ? ' class="active"' : ''}>
+        <li><a href="${href}" data-page="${item.key}"${item.key === currentPage ? ' class="active" aria-current="page"' : ''}>
             <span class="nav-icon"><i class="fa-solid ${item.icon}"></i></span>
             <span>${item.label}</span>
             ${item.badge ? `<span class="nav-badge" id="${item.badge}">0</span>` : ''}
