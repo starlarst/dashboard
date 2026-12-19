@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import hashlib
+from urllib.parse import urlparse
 import json
 import hmac
 import time
@@ -102,6 +103,8 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'active', end_time TIMESTAMP NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
             "ALTER TABLE auctions ADD COLUMN IF NOT EXISTS rarity TEXT NOT NULL DEFAULT 'common'",
+            "ALTER TABLE auctions ADD COLUMN IF NOT EXISTS seller_type TEXT NOT NULL DEFAULT 'discord'",
+            "ALTER TABLE auctions ADD COLUMN IF NOT EXISTS bidder_type TEXT",
             """CREATE TABLE IF NOT EXISTS local_accounts (
                 username TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL, reset_hash TEXT NOT NULL,
@@ -199,7 +202,7 @@ _global_req_count = {'n': 0}
 _req_id_counter = 0
 
 # ── DDoS protection settings ─────────────────────────────────────────────────
-DDOS_BURST_LIMIT = 40
+DDOS_BURST_LIMIT = int(os.getenv('DDOS_BURST_LIMIT', '60'))   # max in-flight requests per IP
 DDOS_GLOBAL_CAP = 500
 DDOS_BAN_DURATION = 3600
 DDOS_MAX_BODY_BYTES = 65536
@@ -220,8 +223,8 @@ DDOS_HONEYPOT_PATHS = [
 
 # ── Secret key ───────────────────────────────────────────────────────────────
 def _get_or_create_secret_key():
-    """Use FLASK_SECRET if set, otherwise persist a generated key to disk."""
-    env_secret = os.environ.get('FLASK_SECRET')
+    """Use SESSION_SECRET (or the older FLASK_SECRET) if set, otherwise persist a generated key."""
+    env_secret = os.environ.get('SESSION_SECRET') or os.environ.get('FLASK_SECRET')
     if env_secret:
         return env_secret
     # Persist in the database (Neon) so sessions survive restarts/deploys on ephemeral-disk hosts.
@@ -244,8 +247,8 @@ def _get_or_create_secret_key():
             conn.close()
     except Exception as e:
         log.warning(f"[secret_key] database key storage failed: {e}")
-    log.warning("[secret_key] FLASK_SECRET is not set and the DB key is unavailable; falling back to a key file "
-                "that is regenerated on ephemeral disks (logs everyone out on deploy) — set FLASK_SECRET.")
+    log.warning("[secret_key] SESSION_SECRET is not set and the DB key is unavailable; falling back to a key file "
+                "that is regenerated on ephemeral disks (logs everyone out on deploy) — set SESSION_SECRET.")
     secret_file = os.path.join(DATA_DIR, '.flask_secret_key')
     try:
         if os.path.exists(secret_file):
@@ -505,6 +508,48 @@ if not os.path.isdir(STATIC_DIR):
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
 
 # ── DDoS protection middleware ───────────────────────────────────────────────
+# ── CSRF: refuse cross-site state-changing requests ─────────────────────────
+# The session cookie is SameSite=Lax; this adds a second wall. Browsers always attach Origin (or at least
+# Sec-Fetch-Site) to cross-site POST/PUT/DELETE, so a mismatch means another website is driving the browser.
+# Requests with neither header are not browsers acting on a victim's cookie, so they pass.
+_SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
+_EXTRA_ORIGINS = {o.strip().rstrip('/').lower() for o in (os.getenv('ALLOWED_ORIGINS') or '').split(',') if o.strip()}
+
+def _csrf_blocked(request) -> bool:
+    if request.method in _SAFE_METHODS:
+        return False
+    origin = request.headers.get('origin') or request.headers.get('referer')
+    if not origin:
+        return request.headers.get('sec-fetch-site') == 'cross-site'
+    parsed = urlparse(origin)
+    if f'{parsed.scheme}://{parsed.netloc}'.lower() in _EXTRA_ORIGINS:
+        return False
+    hosts = {(request.headers.get('host') or '').lower(),
+             (request.headers.get('x-forwarded-host') or '').split(',')[0].strip().lower()}
+    hosts.discard('')
+    return parsed.netloc.lower() not in hosts
+
+# ── Content-Security-Policy ──────────────────────────────────────────────────
+# Inline scripts are allowed because the pages use inline handlers; everything else is pinned to the hosts the
+# app really uses. Starts in report-only mode (violations are logged in the browser console, nothing breaks);
+# set CSP_MODE=enforce once the console is clean.
+_CSP = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://www.youtube.com https://s.ytimg.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com",
+    "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https:",
+    "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+_CSP_HEADER = 'Content-Security-Policy' if (os.getenv('CSP_MODE') or '').lower() == 'enforce' \
+    else 'Content-Security-Policy-Report-Only'
+
 def _add_security_headers(response, req_id=None):
     if req_id:
         response.headers['X-Request-ID'] = req_id
@@ -512,6 +557,8 @@ def _add_security_headers(response, req_id=None):
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), payment=()'
+    response.headers[_CSP_HEADER] = _CSP
     return response
 
 @app.middleware("http")
@@ -546,10 +593,16 @@ async def ddos_guard(request: Request, call_next):
     _global_req_count['n'] += 1
     try:
         if _ip_connections[ip] > DDOS_BURST_LIMIT:
-            _ban_ip(ip, f"burst: {_ip_connections[ip]} concurrent")
+            # Shed load for this request only. No ban: many players can share one IP (school, office, mobile carrier).
+            log.warning(f"[DDoS] Burst from {ip}: {_ip_connections[ip]} concurrent requests")
             return _add_security_headers(
-                PlainTextResponse("Too Many Requests", status_code=429, headers={'Retry-After': '60'})
+                PlainTextResponse("Too Many Requests", status_code=429, headers={'Retry-After': '5'})
             )
+
+        if _csrf_blocked(request):
+            log.warning(f"[CSRF] Blocked cross-site {request.method} {request.url.path} from {ip}")
+            return _add_security_headers(JSONResponse(
+                {'ok': False, 'error': 'Cross-site request blocked.'}, status_code=403))
 
         cl = request.headers.get('content-length')
         body_limit = DDOS_BODY_LIMITS.get(request.url.path, DDOS_MAX_BODY_BYTES)
@@ -857,6 +910,8 @@ def api_delete_account(request: Request):
         conn.execute("DELETE FROM player_stats WHERE account_key = ?", (account_key,))
         conn.execute("DELETE FROM guild_members WHERE account_key = ?", (account_key,))
         conn.execute("DELETE FROM account_links WHERE discord_id = ?", (str(user_id),))
+        if auth_type == 'local':
+            conn.execute("DELETE FROM local_accounts WHERE uid = ?", (str(user_id),))   # otherwise they could sign back in
         conn.commit()
 
         _log_activity(user_id, 'account_deleted', f'self-delete from {ip}')
@@ -901,7 +956,7 @@ def api_admin_users(request: Request):
             except Exception:
                 d = {}
             atype, uid = _split_account(r['account_key'])
-            sid = uid if atype == 'discord' else f'google:{uid}'
+            sid = f'{atype}:{uid}'
             user_list.append({
                 'id': r['account_key'],
                 'nickname': d.get('name') or uid,
@@ -910,7 +965,7 @@ def api_admin_users(request: Request):
                 'is_admin': False,  # computed live on login from ADMIN_USERNAME; not stored per-account
                 'created_at': links.get(uid) or r['last_updated'],
                 'last_login': links.get(uid) or 'Never',
-                'is_online': sid in _session_log and bool(_session_log.get(sid)),
+                'is_online': bool(_session_log.get(sid) or _session_log.get(uid)),
                 'provider': atype,
             })
 
@@ -941,6 +996,36 @@ def api_admin_toggle_admin(user_id: str, request: Request):
                  'not per-account — update ADMIN_USERNAME to change who has admin access.'
     }, 400)
 
+@app.post('/api/admin/users/{user_id}/reset-code')
+def api_admin_issue_reset_code(user_id: str, request: Request):
+    """Support tool for players who lost their reset code. Issues a NEW one-time code (never a password) that the
+    admin passes to the player, who then uses the normal 'Forgot your password?' form. Every use is logged."""
+    user = request.session.get('user')
+    denied = _admin_denied(user)
+    if denied:
+        return denied
+    atype, uid = _split_account(user_id)
+    if atype != 'local':
+        return _json({'ok': False, 'error': 'Only local accounts use reset codes.'}, 400)
+    conn = None
+    try:
+        conn = _db()
+        row = conn.execute("SELECT username FROM local_accounts WHERE uid = ?", (uid,)).fetchone()
+        if not row:
+            return _json({'ok': False, 'error': 'Account not found.'}, 404)
+        code = _gen_reset_code()
+        conn.execute("UPDATE local_accounts SET reset_hash = ? WHERE uid = ?", (_hash_secret(_norm_code(code)), uid))
+        conn.commit()
+        _log_activity(uid, 'admin_reset_code', f"issued by {user.get('login_name')}")
+        log.info(f"[Admin] {user.get('login_name')} issued a reset code for {row['username']}")
+        return {'ok': True, 'username': row['username'], 'reset_code': code}
+    except Exception as e:
+        log.error(f"[Admin/reset-code] Error: {e}")
+        return _json({'ok': False, 'error': 'Could not issue a reset code.'}, 500)
+    finally:
+        if conn:
+            conn.close()
+
 @app.delete('/api/admin/users/{user_id}')
 def api_admin_delete_user(user_id: str, request: Request):
     user = request.session.get('user')
@@ -961,6 +1046,8 @@ def api_admin_delete_user(user_id: str, request: Request):
         conn.execute("DELETE FROM player_stats WHERE account_key = ?", (key,))
         conn.execute("DELETE FROM guild_members WHERE account_key = ?", (key,))
         conn.execute("DELETE FROM account_links WHERE discord_id = ?", (uid,))
+        if atype == 'local':
+            conn.execute("DELETE FROM local_accounts WHERE uid = ?", (uid,))
         conn.commit()
         log.info(f"[Admin] Account {key} deleted by admin")
         return {'ok': True, 'message': 'Account deleted successfully'}
@@ -1290,11 +1377,13 @@ def api_inventory(user_id: str, request: Request):
 
     return {'items': items}
 
-def _player_name(pid):
-    """Display name for a Discord account id, from the leaderboard cache."""
+AUCTION_ACCOUNT_TYPES = ('discord', 'local')   # account types whose ids fit the BIGINT seller/bidder columns
+
+def _player_name(pid, atype='discord'):
+    """Display name for an account id, from the leaderboard cache."""
     with _lock:
         players = cached_data.get('players', {})
-    pd = players.get(f'discord:{pid}') or players.get(str(pid)) or {}
+    pd = players.get(f'{atype or "discord"}:{pid}') or players.get(str(pid)) or {}
     return pd.get('name') or str(pid)
 
 def _auction_seconds_left(end):
@@ -1332,12 +1421,12 @@ def api_auctions():
             'rarity': (dict(r).get('rarity') or 'common'),
             'category': 'weapon',
             'seller': str(r['seller_id']),
-            'seller_name': _player_name(r['seller_id']),
+            'seller_name': _player_name(r['seller_id'], dict(r).get('seller_type')),
             'current_bid': r['current_bid'],
             'bids': 0,
             'time_left': _auction_seconds_left(r['end_time']),
             'top_bidder': str(top) if top else None,
-            'top_bidder_name': _player_name(top) if top else None,
+            'top_bidder_name': _player_name(top, dict(r).get('bidder_type')) if top else None,
             'bid_history': [],
         })
     return {'auctions': auctions}
@@ -1442,17 +1531,19 @@ def _settle_auction(auction_id):
     rarity = dict(row).get('rarity') or 'common'
     seller = row['seller_id']
     winner = row['highest_bidder']
+    stype = dict(row).get('seller_type') or 'discord'
+    btype = dict(row).get('bidder_type') or 'discord'
     amount = int(row['current_bid'] or 0)
 
     if winner is not None:
         # Winner gets the item, seller gets the escrowed gold (it left the bidder's balance at bid time).
-        _inventory_adjust('discord', str(winner), name, +1, rarity)
-        save_stats('discord', str(seller), {}, deltas={'gold': amount})
+        _inventory_adjust(btype, str(winner), name, +1, rarity)
+        save_stats(stype, str(seller), {}, deltas={'gold': amount})
         _log_activity(seller, 'auction_sold', f'{name}: sold for {amount:,} gold')
         _log_activity(winner, 'auction_won', f'{name}: won for {amount:,} gold')
     else:
         # No bids — the item was pulled from the seller's inventory at listing time, so return it.
-        _inventory_adjust('discord', str(seller), name, +1, rarity)
+        _inventory_adjust(stype, str(seller), name, +1, rarity)
         _log_activity(seller, 'auction_expired', f'{name}: no bids, returned to inventory')
 
 def _settle_expired_auctions():
@@ -1488,9 +1579,9 @@ async def api_auction_create(request: Request):
         return _json({'ok': False, 'error': 'Not logged in'}, 401)
     if _strict_rate_limit(_get_real_ip(request), max_calls=10, window=60, scope='auction_create'):
         return _json({'ok': False, 'error': 'Too many listings. Slow down.'}, 429)
-    # Auctions credit gold and items by bare Discord id, so only Discord accounts may trade for now.
-    if (user.get('auth_type') or 'discord') != 'discord':
-        return _json({'ok': False, 'error': 'Auctions are only available for Discord accounts right now.'}, 403)
+    stype = user.get('auth_type') or 'discord'
+    if stype not in AUCTION_ACCOUNT_TYPES:
+        return _json({'ok': False, 'error': 'Auctions are not available for this account type.'}, 403)
 
     body = await _get_json(request)
     name = str(body.get('name') or '').strip()[:100]
@@ -1520,7 +1611,7 @@ async def api_auction_create(request: Request):
                 return {'ok': False, 'error': f'You can only have {AUCTION_MAX_ACTIVE_PER_SELLER} active listings.'}, 400
 
             # The item leaves the seller's inventory while it is listed.
-            rarity = _inventory_adjust('discord', str(seller), name, -1)
+            rarity = _inventory_adjust(stype, str(seller), name, -1)
             if rarity is None:
                 return {'ok': False, 'error': "You don't have that item."}, 400
             try:
@@ -1528,14 +1619,14 @@ async def api_auction_create(request: Request):
                 conn = _db()
                 try:
                     conn.execute(
-                        "INSERT INTO auctions (item_name, seller_id, current_bid, status, end_time, rarity) "
-                        "VALUES (?, ?, ?, 'active', ?, ?)",
-                        (name, seller, start, end, rarity))
+                        "INSERT INTO auctions (item_name, seller_id, seller_type, current_bid, status, end_time, rarity) "
+                        "VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                        (name, seller, stype, start, end, rarity))
                     conn.commit()
                 finally:
                     conn.close()
             except Exception:
-                _inventory_adjust('discord', str(seller), name, +1, rarity)   # give the item back
+                _inventory_adjust(stype, str(seller), name, +1, rarity)   # give the item back
                 raise
             _log_activity(seller, 'auction_create', f'{name}: start {start} gold, {hours}h')
             return {'ok': True}, 200
@@ -1554,9 +1645,10 @@ async def api_auction_bid(request: Request):
         return _json({'ok': False, 'error': 'Not logged in'}, 401)
     if _strict_rate_limit(_get_real_ip(request), max_calls=30, window=60, scope='bid'):
         return _json({'ok': False, 'error': 'Too many bids. Slow down.'}, 429)
-    # auctions.seller_id / highest_bidder are BIGINT, which fits Discord ids but not Google's 21-digit ids.
-    if (user.get('auth_type') or 'discord') != 'discord':
-        return _json({'ok': False, 'error': 'Bidding is only available for Discord accounts right now.'}, 403)
+    # seller_id / highest_bidder are BIGINT: Discord and local ids fit, legacy 21-digit Google ids do not.
+    btype = user.get('auth_type') or 'discord'
+    if btype not in AUCTION_ACCOUNT_TYPES:
+        return _json({'ok': False, 'error': 'Bidding is not available for this account type.'}, 403)
 
     body = await _get_json(request)
     try:
@@ -1579,12 +1671,13 @@ async def api_auction_bid(request: Request):
                 return {'ok': False, 'error': 'This auction is no longer active.'}, 404
             if _auction_seconds_left(row['end_time']) <= 0:
                 return {'ok': False, 'error': 'This auction has ended.'}, 400
-            if int(row['seller_id']) == bidder:
+            if int(row['seller_id']) == bidder and (dict(row).get('seller_type') or 'discord') == btype:
                 return {'ok': False, 'error': "You can't bid on your own listing."}, 400
 
             old_bid = int(row['current_bid'] or 0)
             prev = row['highest_bidder']
-            if prev is not None and int(prev) == bidder:
+            prev_type = dict(row).get('bidder_type') or 'discord'
+            if prev is not None and int(prev) == bidder and prev_type == btype:
                 return {'ok': False, 'error': "You're already the highest bidder."}, 400
             # With no bids yet, current_bid holds the seller's starting price, which may be matched.
             if prev is None:
@@ -1592,25 +1685,25 @@ async def api_auction_bid(request: Request):
                     return {'ok': False, 'error': f'Bid must be at least {max(old_bid, 1):,} gold.'}, 400
             elif amount <= old_bid:
                 return {'ok': False, 'error': f'Bid must be higher than {old_bid:,} gold.'}, 400
-            if int(get_stats('discord', str(bidder)).get('gold') or 0) < amount:
+            if int(get_stats(btype, str(bidder)).get('gold') or 0) < amount:
                 return {'ok': False, 'error': 'Not enough gold.'}, 400
 
             # Escrow the bid, record it, then refund the previous top bidder.
-            merged = save_stats('discord', str(bidder), {}, deltas={'gold': -amount})
+            merged = save_stats(btype, str(bidder), {}, deltas={'gold': -amount})
             try:
                 conn = _db()
                 try:
                     conn.execute(
-                        "UPDATE auctions SET current_bid=?, highest_bidder=? WHERE id=? AND status='active'",
-                        (amount, bidder, auction_id))
+                        "UPDATE auctions SET current_bid=?, highest_bidder=?, bidder_type=? WHERE id=? AND status='active'",
+                        (amount, bidder, btype, auction_id))
                     conn.commit()
                 finally:
                     conn.close()
             except Exception:
-                save_stats('discord', str(bidder), {}, deltas={'gold': amount})   # undo the escrow
+                save_stats(btype, str(bidder), {}, deltas={'gold': amount})   # undo the escrow
                 raise
             if prev is not None and old_bid > 0:
-                save_stats('discord', str(int(prev)), {}, deltas={'gold': old_bid})
+                save_stats(prev_type, str(int(prev)), {}, deltas={'gold': old_bid})
             _log_activity(bidder, 'auction_bid', f'auction {auction_id}: {amount} gold')
             return {'ok': True, 'gold': merged['gold']}, 200
 

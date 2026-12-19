@@ -20,45 +20,74 @@
             <div class="auth-particle auth-particle-2"></div>
             <div class="auth-particle auth-particle-3"></div>
         </div>
-        <div class="auth-container">
-            <div class="auth-brand">
-                <div class="auth-logo">
-                    <i class="fas fa-shield-halved"></i>
-                </div>
-                <h1 class="auth-title">Realm of Valor</h1>
-                <p class="auth-subtitle">Forge Your Legend</p>
+        <div class="auth-container auth-slide" id="authCard">
+
+            <!-- Left pane: sign in / reset password -->
+            <div class="auth-pane auth-pane--in">
+                <form id="login-form" class="auth-form" autocomplete="on">
+                    <h2 class="auth-pane-title">Sign in</h2>
+                    <p class="auth-lead">Use your adventurer name and password.</p>
+                    <label class="auth-field"><span>Adventurer name</span>
+                        <input id="loginUser" name="username" autocomplete="username" maxlength="60" spellcheck="false" required></label>
+                    <label class="auth-field"><span>Password</span>
+                        <input id="loginPass" name="password" type="password" autocomplete="current-password" maxlength="200" required></label>
+                    <p class="auth-error" id="loginError" role="alert"></p>
+                    <button type="submit" class="auth-btn" id="loginBtn">SIGN IN</button>
+                    <button type="button" class="auth-link" id="forgotBtn">Forgot your password?</button>
+                    <button type="button" class="auth-link auth-mobile-only" id="goRegister">New here? Create an adventurer</button>
+                </form>
+
+                <form id="reset-form" class="auth-form" hidden>
+                    <h2 class="auth-pane-title">Reset password</h2>
+                    <p class="auth-lead">Enter your adventurer name and reset code. You will get a new password and a new reset code, both shown once.</p>
+                    <label class="auth-field"><span>Adventurer name</span>
+                        <input id="resetUser" name="username" autocomplete="username" maxlength="60" spellcheck="false" required></label>
+                    <label class="auth-field"><span>Reset code</span>
+                        <input id="resetCode" name="reset_code" autocomplete="off" maxlength="40" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" required></label>
+                    <p class="auth-error" id="resetError" role="alert"></p>
+                    <button type="submit" class="auth-btn" id="resetBtn">RESET PASSWORD</button>
+                    <button type="button" class="auth-link" id="resetBack">Back to sign in</button>
+                </form>
             </div>
-            <form id="login-form" class="auth-form" autocomplete="on">
-                <p class="auth-lead">Sign in with your adventurer name and password.</p>
-                <label class="auth-field"><span>Adventurer name</span>
-                    <input id="loginUser" name="username" autocomplete="username" maxlength="60" spellcheck="false" required></label>
-                <label class="auth-field"><span>Password</span>
-                    <input id="loginPass" name="password" type="password" autocomplete="current-password" maxlength="200" required></label>
-                <p class="auth-error" id="loginError" role="alert"></p>
-                <button type="submit" class="auth-btn" id="loginBtn">Sign in</button>
-                <button type="button" class="auth-link" id="createBtn">Create a new adventurer</button>
-                <button type="button" class="auth-link" id="forgotBtn">Forgot your password?</button>
-                <p class="auth-foot"><i class="fa-solid fa-lock" aria-hidden="true"></i>New adventurers get a password that is shown only once.</p>
-            </form>
 
-            <form id="reset-form" class="auth-form" hidden>
-                <p class="auth-lead">Enter your adventurer name and your reset code. You will get a new password and a new reset code, both shown once.</p>
-                <label class="auth-field"><span>Adventurer name</span>
-                    <input id="resetUser" name="username" autocomplete="username" maxlength="60" spellcheck="false" required></label>
-                <label class="auth-field"><span>Reset code</span>
-                    <input id="resetCode" name="reset_code" autocomplete="off" maxlength="40" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" required></label>
-                <p class="auth-error" id="resetError" role="alert"></p>
-                <button type="submit" class="auth-btn" id="resetBtn">Reset my password</button>
-                <button type="button" class="auth-link" id="resetBack">Back to sign in</button>
-            </form>
+            <!-- Right pane: create an adventurer / save your details -->
+            <div class="auth-pane auth-pane--up">
+                <div id="signup-intro" class="auth-form" hidden>
+                    <h2 class="auth-pane-title">Create your adventurer</h2>
+                    <p class="auth-lead">We generate a unique name, password and reset code for you. They are shown once, so be ready to save them.</p>
+                    <p class="auth-error" id="signupError" role="alert"></p>
+                    <button type="button" class="auth-btn" id="createBtn">CREATE ADVENTURER</button>
+                    <p class="auth-foot"><i class="fa-solid fa-lock" aria-hidden="true"></i>No email needed. Losing both your password and reset code means losing the account.</p>
+                    <button type="button" class="auth-link auth-mobile-only" id="goLogin">Already have one? Sign in</button>
+                </div>
 
-            <div id="creds-panel" class="auth-form" hidden>
-                <p class="auth-lead"><strong>Save these now.</strong> They are shown only once. There is no other way to get them back.</p>
-                <div class="auth-cred"><span>Adventurer name</span><code id="credUser"></code><button type="button" class="auth-copy" data-copy="credUser">Copy</button></div>
-                <div class="auth-cred"><span>Password</span><code id="credPass"></code><button type="button" class="auth-copy" data-copy="credPass">Copy</button></div>
-                <div class="auth-cred"><span>Reset code</span><code id="credReset"></code><button type="button" class="auth-copy" data-copy="credReset">Copy</button></div>
-                <label class="auth-check"><input type="checkbox" id="credSaved"> I have saved my adventurer name, password and reset code.</label>
-                <button type="button" class="auth-btn" id="credContinue" disabled>Enter the realm</button>
+                <div id="creds-panel" class="auth-form" hidden>
+                    <h2 class="auth-pane-title">Save these now</h2>
+                    <p class="auth-lead">They are shown only once. There is no other way to get them back.</p>
+                    <div class="auth-cred"><span>Adventurer name</span><code id="credUser"></code><button type="button" class="auth-copy" data-copy="credUser">Copy</button></div>
+                    <div class="auth-cred"><span>Password</span><code id="credPass"></code><button type="button" class="auth-copy" data-copy="credPass">Copy</button></div>
+                    <div class="auth-cred"><span>Reset code</span><code id="credReset"></code><button type="button" class="auth-copy" data-copy="credReset">Copy</button></div>
+                    <label class="auth-check"><input type="checkbox" id="credSaved"> I have saved my adventurer name, password and reset code.</label>
+                    <button type="button" class="auth-btn" id="credContinue" disabled>ENTER THE REALM</button>
+                </div>
+            </div>
+
+            <!-- Sliding gradient overlay (desktop) -->
+            <div class="auth-overlay-wrap">
+                <div class="auth-overlay">
+                    <div class="auth-overlay-panel auth-overlay-left">
+                        <div class="auth-ov-logo"><i class="fas fa-shield-halved" aria-hidden="true"></i></div>
+                        <h2 class="auth-ov-title">Welcome back</h2>
+                        <p class="auth-ov-text">Already have an adventurer? Sign in to continue your legend.</p>
+                        <button type="button" class="auth-ghost" id="toLogin">&larr; SIGN IN</button>
+                    </div>
+                    <div class="auth-overlay-panel auth-overlay-right">
+                        <div class="auth-ov-logo"><i class="fas fa-shield-halved" aria-hidden="true"></i></div>
+                        <h2 class="auth-ov-title">Realm of Valor</h2>
+                        <p class="auth-ov-text">New here? Create an adventurer and forge your legend.</p>
+                        <button type="button" class="auth-ghost" id="toRegister">CREATE ADVENTURER &rarr;</button>
+                    </div>
+                </div>
             </div>
         </div>
     </section>

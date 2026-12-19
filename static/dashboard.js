@@ -556,13 +556,16 @@ function switchTab() { /* no-op: single social login screen now */
 // ── Local accounts: username + generated password ──────────────────────────
 function setupLocalAuth() {
     const $ = id => document.getElementById(id);
-    const forms = ['login-form', 'reset-form', 'creds-panel'];
+    const forms = ['login-form', 'reset-form', 'signup-intro', 'creds-panel'];
+    const registerSide = new Set(['signup-intro', 'creds-panel']);     // these live on the right-hand pane
     let pending = null;                       // { username, password } held only until the player signs in
 
     function showPanel(id) {
         forms.forEach(f => { $(f).hidden = f !== id; });
-        $('loginError').textContent = '';
-        $('resetError').textContent = '';
+        ['loginError', 'resetError', 'signupError'].forEach(e => { $(e).textContent = ''; });
+        $('authCard').classList.toggle('is-register', registerSide.has(id));    // slides the gradient panel
+        const first = $(id).querySelector('input:not([type="checkbox"]), button.auth-btn');
+        if (first) setTimeout(() => { try { first.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 380);
     }
 
     async function post(url, body) {
@@ -598,8 +601,11 @@ function setupLocalAuth() {
         const r = await post('/api/local/register', {});
         $('createBtn').disabled = false;
         if (r.ok) showCredentials(r.data);
-        else $('loginError').textContent = r.data.error || 'Could not create the account.';
+        else $('signupError').textContent = r.data.error || 'Could not create the account.';
     });
+
+    ['toRegister', 'goRegister'].forEach(id => $(id).addEventListener('click', () => showPanel('signup-intro')));
+    ['toLogin', 'goLogin'].forEach(id => $(id).addEventListener('click', () => showPanel('login-form')));
 
     $('login-form').addEventListener('submit', async e => {
         e.preventDefault();
@@ -937,7 +943,7 @@ async function refreshAdminPanel() {
             if (tbody) {
                 tbody.innerHTML = '';
                 usersData.users.forEach(user => {
-                    const isYou = user.id == currentUser?.discord_id;
+                    const isYou = String(user.id).split(':').pop() === String(currentUser?.discord_id) && user.provider === (currentUser?.auth_type || 'discord');
                     const tr    = document.createElement('tr');
                     if (isYou) tr.className = 'lb-you';
                     const safeNickname = escapeHTML(user.nickname);
@@ -951,11 +957,21 @@ async function refreshAdminPanel() {
                         <td><span class="${user.is_online ? 'admin-status-online' : 'admin-status-offline'}">${user.is_online ? '🟢 Online' : '⚫ Offline'}</span></td>
                         <td style="font-size:0.7rem;color:#444">${new Date(user.created_at).toLocaleDateString()}</td>
                         <td style="text-align:center">${!isYou ? `
-                            <button onclick="toggleAdmin(${user.id})" class="admin-action-btn ${user.is_admin ? 'warning' : ''}">${user.is_admin ? '👑' : '⭐'}</button>
-                            <button onclick="deleteUser(${user.id})" class="admin-action-btn danger"><i class="fa-solid fa-trash"></i></button>
+                            <button data-act="toggle" data-id="${escapeHTML(user.id)}" class="admin-action-btn ${user.is_admin ? 'warning' : ''}" title="Admin status">${user.is_admin ? '👑' : '⭐'}</button>
+                            ${user.provider === 'local' ? `<button data-act="reset" data-id="${escapeHTML(user.id)}" class="admin-action-btn" title="Issue a new reset code"><i class="fa-solid fa-key"></i></button>` : ''}
+                            <button data-act="delete" data-id="${escapeHTML(user.id)}" class="admin-action-btn danger" title="Delete account"><i class="fa-solid fa-trash"></i></button>
                         ` : `<span style="font-size:0.65rem;color:#444;padding:3px 10px;background:rgba(255,255,255,.03);border-radius:6px">You</span>`}</td>`;
                     tbody.appendChild(tr);
                 });
+                // One delegated handler. Ids look like "local:123", so they must not be pasted into inline onclick code.
+                tbody.onclick = e => {
+                    const b = e.target.closest('[data-act]');
+                    if (!b) return;
+                    const id = b.dataset.id;
+                    if (b.dataset.act === 'toggle') toggleAdmin(id);
+                    else if (b.dataset.act === 'delete') deleteUser(id);
+                    else if (b.dataset.act === 'reset') issueResetCode(id);
+                };
             }
         }
 
@@ -1138,10 +1154,61 @@ function setupEditPlayerModal() {
     document.getElementById('editPlayerForm')?.addEventListener('submit', handleEditPlayerSubmit);
 }
 
+function showSecretDialog(title, rows, note) {
+    document.getElementById('secretDialog')?.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'secretDialog';
+    wrap.className = 'secret-dialog';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', title);
+    const box = document.createElement('div');
+    box.className = 'secret-box';
+    const h = document.createElement('h3');
+    h.textContent = title;
+    box.appendChild(h);
+    rows.forEach(([label, value]) => {
+        const row = document.createElement('div');
+        row.className = 'secret-row';
+        const l = document.createElement('span');
+        l.textContent = label;
+        const c = document.createElement('code');
+        c.textContent = value;
+        row.append(l, c);
+        box.appendChild(row);
+    });
+    if (note) { const n = document.createElement('p'); n.textContent = note; box.appendChild(n); }
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'auth-btn';
+    close.textContent = 'Done';
+    const dismiss = () => { wrap.remove(); document.removeEventListener('keydown', onKey); };
+    const onKey = e => { if (e.key === 'Escape') dismiss(); };
+    close.addEventListener('click', dismiss);
+    wrap.addEventListener('mousedown', e => { if (e.target === wrap) dismiss(); });
+    document.addEventListener('keydown', onKey);
+    box.appendChild(close);
+    wrap.appendChild(box);
+    document.body.appendChild(wrap);
+    close.focus();
+}
+
+async function issueResetCode(userId) {
+    if (!confirm('Issue a new reset code for this player?\nTheir old reset code stops working. Their password is not changed.')) return;
+    try {
+        const res  = await fetch(`${API_BASE}/api/admin/users/${encodeURIComponent(userId)}/reset-code`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+        const data = await res.json();
+        if (!data.ok) { showToast(data.error || 'Could not issue a reset code', true); return; }
+        showSecretDialog('Reset code issued',
+            [['Adventurer name', data.username], ['Reset code', data.reset_code]],
+            'Give this to the player privately. It is shown only once. They enter it under "Forgot your password?" to get a new password.');
+    } catch { showToast('Server error', true); }
+}
+
 async function toggleAdmin(userId) {
     if (!confirm('Change this user\'s admin status?')) return;
     try {
-        const res  = await fetch(`${API_BASE}/api/admin/users/${userId}/toggle-admin`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+        const res  = await fetch(`${API_BASE}/api/admin/users/${encodeURIComponent(userId)}/toggle-admin`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
         const data = await res.json();
         if (data.ok) { showToast(data.message); await refreshAdminPanel(); }
         else showToast(data.error || 'Failed to toggle admin status', true);
@@ -1152,7 +1219,7 @@ async function deleteUser(userId) {
     if (!confirm('⚠️ Delete this user permanently?')) return;
     if (!confirm('Really? All data will be destroyed.')) return;
     try {
-        const res  = await fetch(`${API_BASE}/api/admin/users/${userId}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
+        const res  = await fetch(`${API_BASE}/api/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
         const data = await res.json();
         if (data.ok) { showToast(data.message); await refreshAdminPanel(); }
         else showToast(data.error || 'Failed to delete user', true);
